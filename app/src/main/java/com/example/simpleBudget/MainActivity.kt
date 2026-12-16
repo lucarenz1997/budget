@@ -101,8 +101,6 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.max
 
-// ---------------- MODELS ----------------
-
 data class ExpenseEntry(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -129,14 +127,12 @@ data class AnalyticsSummary(
     val byCategory: Map<String, Double>
 )
 
-// ---------------- PUBLIC RATE API ----------------
-
 object ExchangeRateApi {
     suspend fun fetchRates(baseCurrency: String): Result<Map<String, Double>> =
         withContext(Dispatchers.IO) {
             try {
                 val code = baseCurrency.trim().uppercase(Locale.ROOT)
-                val url = URL("https://open.er-api.com/v6/latest/$code")
+                val url = URL("https://open.er-api.com/v6/latest/" + code)
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 8000
@@ -145,7 +141,7 @@ object ExchangeRateApi {
                 conn.inputStream.bufferedReader().use { reader ->
                     val json = JSONObject(reader.readText())
                     if (json.optString("result") != "success") {
-                        return@withContext Result.failure(Exception("API returned non-success status"))
+                        return@withContext Result.failure(Exception("API error"))
                     }
                     val ratesObj = json.getJSONObject("rates")
                     val map = mutableMapOf<String, Double>()
@@ -165,8 +161,6 @@ object ExchangeRateApi {
             }
         }
 }
-
-// ---------------- IN-MEMORY ENGINE ----------------
 
 class InMemoryBudgetState {
     var mainCurrency: String by mutableStateOf("USD")
@@ -195,7 +189,7 @@ class InMemoryBudgetState {
         currencyRatesToMain.clear()
         currencyRatesToMain.putAll(rates)
         currencyRatesToMain[cleanBase] = 1.0
-        lastRateStatus = "Synced ${currencyRatesToMain.size} currencies ($cleanBase)"
+        lastRateStatus = "Synced " + currencyRatesToMain.size + " currencies (" + cleanBase + ")"
     }
 
     fun toMainCurrency(amount: Double, fromCurrency: String): Double {
@@ -251,7 +245,6 @@ class InMemoryBudgetState {
         val minStart = expenses.minOf { it.startDate }
         val maxEnd = maxOf(today, expenses.maxOf { it.endDate })
         val allDaysCount = max(1L, ChronoUnit.DAYS.between(minStart, maxEnd) + 1)
-
         val last30Start = today.minusDays(29)
 
         var totalMain = 0.0
@@ -290,32 +283,41 @@ class InMemoryBudgetState {
     }
 }
 
-// ---------------- CSV & JPG EXPORT/IMPORT ----------------
-
 object BudgetIo {
-    private val fmt = DateTimeFormatter.ISO_LOCAL_DATE
+    private val isoDateFormatter: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
+
+    private fun twoDecimals(value: Double): String {
+        return String.format(Locale.US, "%.2f", value)
+    }
+
+    private fun cleanCsvCell(raw: String): String {
+        return raw.replace(",", " ").replace("
+", " ").replace("
+", " ").trim()
+    }
 
     fun exportExpensesCsv(context: Context, uri: Uri, state: InMemoryBudgetState): Boolean {
         return try {
             context.contentResolver.openOutputStream(uri)?.use { out ->
                 OutputStreamWriter(out).use { writer ->
-                    writer.appendLine("id,name,total_amount,currency,main_currency_amount,category,country,start_date,end_date,days")
-                    for (e in state.expenses) {
-                        val mainAmt = state.toMainCurrency(e.totalAmount, e.currency)
-                        writer.appendLine(
-                            listOf(
-                                escapeCsv(e.id),
-                                escapeCsv(e.name),
-                                e.totalAmount.toString(),
-                                escapeCsv(e.currency),
-                                String.format(Locale.US, "%.2f", mainAmt),
-                                escapeCsv(e.category),
-                                escapeCsv(e.country),
-                                e.startDate.format(fmt),
-                                e.endDate.format(fmt),
-                                e.dayCount.toString()
-                            ).joinToString(",")
-                        )
+                    writer.appendLine("id,name,total_amount,currency,main_currency_amount,category,country,start_date,end_date,days
+")
+                    for (entry in state.expenses) {
+                        val mainAmt = state.toMainCurrency(entry.totalAmount, entry.currency)
+                        val row = listOf(
+                            cleanCsvCell(entry.id),
+                            cleanCsvCell(entry.name),
+                            twoDecimals(entry.totalAmount),
+                            cleanCsvCell(entry.currency),
+                            twoDecimals(mainAmt),
+                            cleanCsvCell(entry.category),
+                            cleanCsvCell(entry.country),
+                            entry.startDate.format(isoDateFormatter),
+                            entry.endDate.format(isoDateFormatter),
+                            entry.dayCount.toString()
+                        ).joinToString(",")
+                        writer.append(row + "
+")
                     }
                 }
             }
@@ -329,18 +331,25 @@ object BudgetIo {
         return try {
             context.contentResolver.openOutputStream(uri)?.use { out ->
                 OutputStreamWriter(out).use { writer ->
-                    writer.appendLine("metric,key,value_$mainCurrency")
-                    writer.appendLine("summary,total_spent,${String.format(Locale.US, "%.2f", summary.totalInMainCurrency)}")
-                    writer.appendLine("summary,30d_daily_avg,${String.format(Locale.US, "%.2f", summary.last30DaysDailyAvg)}")
-                    writer.appendLine("summary,all_time_daily_avg,${String.format(Locale.US, "%.2f", summary.allTimeDailyAvg)}")
-                    summary.byMonth.forEach { (ym, v) ->
-                        writer.appendLine("by_month,$ym,${String.format(Locale.US, "%.2f", v)}")
+                    writer.append("metric,key,value_" + cleanCsvCell(mainCurrency) + "
+")
+                    writer.append("summary,total_spent," + twoDecimals(summary.totalInMainCurrency) + "
+")
+                    writer.append("summary,30d_daily_avg," + twoDecimals(summary.last30DaysDailyAvg) + "
+")
+                    writer.append("summary,all_time_daily_avg," + twoDecimals(summary.allTimeDailyAvg) + "
+")
+                    for (monthEntry in summary.byMonth.entries) {
+                        writer.append("by_month," + monthEntry.key.toString() + "," + twoDecimals(monthEntry.value) + "
+")
                     }
-                    summary.byCountry.forEach { (c, v) ->
-                        writer.appendLine("by_country,${escapeCsv(c)},${String.format(Locale.US, "%.2f", v)}")
+                    for (countryEntry in summary.byCountry.entries) {
+                        writer.append("by_country," + cleanCsvCell(countryEntry.key) + "," + twoDecimals(countryEntry.value) + "
+")
                     }
-                    summary.byCategory.forEach { (cat, v) ->
-                        writer.appendLine("by_category,${escapeCsv(cat)},${String.format(Locale.US, "%.2f", v)}")
+                    for (catEntry in summary.byCategory.entries) {
+                        writer.append("by_category," + cleanCsvCell(catEntry.key) + "," + twoDecimals(catEntry.value) + "
+")
                     }
                 }
             }
@@ -351,56 +360,64 @@ object BudgetIo {
     }
 
     fun importExpensesCsv(context: Context, uri: Uri, state: InMemoryBudgetState): Int {
-        var imported = 0
+        var importedCount = 0
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 BufferedReader(InputStreamReader(input)).use { reader ->
-                    var line = reader.readLine() ?: return 0
-                    val lower = line.lowercase(Locale.ROOT)
-                    val isHeader = lower.startsWith("id,") || lower.startsWith("name,")
-                    if (!isHeader) {
-                        if (parseCsvRow(line, state) != null) imported++
+                    var currentLine = reader.readLine() ?: return 0
+                    val lowered = currentLine.lowercase(Locale.ROOT)
+                    val looksLikeHeader = lowered.startsWith("id,") || lowered.startsWith("name,")
+                    if (!looksLikeHeader) {
+                        if (parseAndAddRow(currentLine, state)) {
+                            importedCount++
+                        }
                     }
                     while (true) {
-                        line = reader.readLine() ?: break
-                        if (line.isBlank()) continue
-                        if (parseCsvRow(line, state) != null) imported++
+                        val nextLine = reader.readLine() ?: break
+                        if (nextLine.isBlank()) continue
+                        if (parseAndAddRow(nextLine, state)) {
+                            importedCount++
+                        }
                     }
                 }
             }
         } catch (_: Exception) {
         }
-        return imported
+        return importedCount
     }
 
-    private fun parseCsvRow(line: String, state: InMemoryBudgetState): ExpenseEntry? {
-        val cols = splitCsvLine(line)
+    private fun parseAndAddRow(line: String, state: InMemoryBudgetState): Boolean {
+        val parts = line.split(",").map { it.trim().removeSurrounding(""") }
         return try {
-            if (cols.size >= 9) {
-                val name = cols[1]
-                val amt = cols[2].toDouble()
-                val curr = cols[3].ifBlank { state.mainCurrency }
-                val cat = cols[5].ifBlank { "Misc" }
-                val country = cols[6].ifBlank { state.lastUsedCountry.ifBlank { "General" } }
-                val start = LocalDate.parse(cols[7], fmt)
-                val end = LocalDate.parse(cols[8], fmt)
+            if (parts.size >= 9) {
+                val name = parts[1]
+                val amt = parts[2].toDouble()
+                val curr = parts[3].ifBlank { state.mainCurrency }
+                val cat = parts[5].ifBlank { "Misc" }
+                val country = parts[6].ifBlank { state.lastUsedCountry.ifBlank { "General" } }
+                val start = LocalDate.parse(parts[7], isoDateFormatter)
+                val end = LocalDate.parse(parts[8], isoDateFormatter)
                 state.addExpense(name, amt, curr, cat, country, start, end)
-                state.expenses.first()
-            } else if (cols.size >= 6) {
-                val name = cols[0]
-                val amt = cols[1].toDouble()
-                val curr = cols[2].ifBlank { state.mainCurrency }
-                val cat = cols[3].ifBlank { "Misc" }
-                val country = cols[4].ifBlank { state.lastUsedCountry.ifBlank { "General" } }
-                val start = LocalDate.parse(cols[5], fmt)
-                val end = if (cols.size >= 7 && cols[6].isNotBlank()) LocalDate.parse(cols[6], fmt) else start
+                true
+            } else if (parts.size >= 6) {
+                val name = parts[0]
+                val amt = parts[1].toDouble()
+                val curr = parts[2].ifBlank { state.mainCurrency }
+                val cat = parts[3].ifBlank { "Misc" }
+                val country = parts[4].ifBlank { state.lastUsedCountry.ifBlank { "General" } }
+                val start = LocalDate.parse(parts[5], isoDateFormatter)
+                val end = if (parts.size >= 7 && parts[6].isNotBlank()) {
+                    LocalDate.parse(parts[6], isoDateFormatter)
+                } else {
+                    start
+                }
                 state.addExpense(name, amt, curr, cat, country, start, end)
-                state.expenses.first()
+                true
             } else {
-                null
+                false
             }
         } catch (_: Exception) {
-            null
+            false
         }
     }
 
@@ -422,7 +439,7 @@ object BudgetIo {
         }
         val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = AndroidColor.parseColor("#475569")
-            textSize = 26f
+            textSize = 25f
         }
         val sectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = AndroidColor.parseColor("#0F172A")
@@ -441,14 +458,12 @@ object BudgetIo {
         }
 
         var y = 78f
-        canvas.drawText("Budget Report ($mainCurrency)", 60f, y, titlePaint)
+        canvas.drawText("Budget Report (" + mainCurrency + ")", 60f, y, titlePaint)
         y += 44f
-        canvas.drawText(
-            "Total: ${fmtAmt(summary.totalInMainCurrency)} $mainCurrency | 30D: ${fmtAmt(summary.last30DaysDailyAvg)}/d | All-Time: ${fmtAmt(summary.allTimeDailyAvg)}/d",
-            60f,
-            y,
-            subPaint
-        )
+        val headerStats = "Total: " + twoDecimals(summary.totalInMainCurrency) + " " + mainCurrency +
+            " | 30D: " + twoDecimals(summary.last30DaysDailyAvg) + "/d" +
+            " | All-Time: " + twoDecimals(summary.allTimeDailyAvg) + "/d"
+        canvas.drawText(headerStats, 60f, y, subPaint)
 
         fun drawBarSection(sectionTitle: String, entries: List<Pair<String, Double>>) {
             y += 62f
@@ -460,19 +475,9 @@ object BudgetIo {
                 return
             }
             val maxVal = max(1.0, entries.maxOf { it.second })
-            entries.take(5).forEach { (k, v) ->
+            for (pair in entries.take(5)) {
                 y += 42f
-                canvas.drawText("$k: ${fmtAmt(v)} $mainCurrency", 60f, y, labelPaint)
+                canvas.drawText(pair.first + ": " + twoDecimals(pair.second) + " " + mainCurrency, 60f, y, labelPaint)
                 y += 12f
                 canvas.drawRect(60f, y, width - 60f, y + 20f, barBgPaint)
-                val barWidth = ((width - 120f) * (v / maxVal)).toFloat().coerceIn(8f, width - 120f)
-                canvas.drawRect(60f, y, 60f + barWidth, y + 20f, barFillPaint)
-            }
-        }
-
-        drawBarSection("By Category", summary.byCategory.entries.map { it.key to it.value })
-        drawBarSection("By Country", summary.byCountry.entries.map { it.key to it.value })
-        drawBarSection("By Month", summary.byMonth.entries.map { it.key.toString() to it.value })
-
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "budget_report_${Sys
+                val barWidth = ((width - 120f) * (pair.second / maxVal)).
